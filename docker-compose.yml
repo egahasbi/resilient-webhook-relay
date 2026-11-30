@@ -1,0 +1,38 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: relay
+      POSTGRES_PASSWORD: relay
+      POSTGRES_DB: webhook_relay
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U relay -d webhook_relay"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  relay:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "4000:4000"
+    environment:
+      PORT: "4000"
+      NODE_ENV: production
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:-dev-relay-hmac-secret-change-me}
+      REPLAY_WINDOW_SECONDS: "300"
+      DATABASE_URL: postgres://relay:relay@postgres:5432/webhook_relay
+      TARGET_URL: http://localhost:4000/mock-target/events
+      WORKER_CONCURRENCY: "4"
+      MAX_ATTEMPTS: "5"
+
+volumes:
+  postgres_data:
