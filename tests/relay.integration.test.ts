@@ -356,4 +356,59 @@ describe('Resilient Webhook Relay integration', () => {
     await waitFor(async () => claim.mock.calls.length >= 3);
     expect((await request(baseUrl).get('/api/health')).status).toBe(200);
   });
+
+  it('redelivers an event whose result could not be saved, instead of losing it', async () => {
+    const { ctx } = await startTestServer({ deliveryTimeoutMs: 100 });
+    vi.spyOn(ctx.store, 'recordAttemptAndTransition').mockRejectedValueOnce(
+      new Error('database is down'),
+    );
+
+    const body = JSON.stringify({
+      eventId: 'evt_stuck_1',
+      source: 'salesforce.platform_event',
+      eventType: 'CaseEscalated__e',
+      idempotencyKey: 'sf_case_stuck_1',
+      occurredAt: new Date().toISOString(),
+      payload: { priority: 'High' },
+    });
+    const ingest = await request(ctx.app)
+      .post('/api/webhooks/ingest')
+      .set(makeSignedHeaders(body))
+      .send(body);
+    expect(ingest.status).toBe(202);
+    const rowId = ingest.body.id as string;
+
+    await waitFor(async () => {
+      const detail = await ctx.store.getEventWithAttempts(rowId);
+      return detail?.event.status === 'DELIVERED';
+    });
+
+    // Sent twice (at-least-once), written downstream once thanks to the Idempotency-Key.
+    expect(ctx.mockTarget.getSnapshot().uniqueKeysReceived).toBe(1);
+    const detail = await ctx.store.getEventWithAttempts(rowId);
+    expect(detail?.attempts).toHaveLength(1);
+  });
+
+  it('requeues only events that have been in PROCESSING too long', async () => {
+    const { ctx } = await startTestServer();
+    await ctx.dispatcher.stop();
+    await ctx.store.ingestEvent({
+      eventId: 'evt_claim_1',
+      source: 'salesforce.platform_event',
+      eventType: 'CaseEscalated__e',
+      idempotencyKey: 'sf_case_claim_1',
+      occurredAt: new Date().toISOString(),
+      payload: {},
+      headers: {},
+      maxAttempts: 3,
+    });
+    const claimedAt = new Date().toISOString();
+    expect(await ctx.store.claimDueEvents(1, claimedAt)).toHaveLength(1);
+
+    const before = new Date(Date.parse(claimedAt) - 1000).toISOString();
+    const after = new Date(Date.parse(claimedAt) + 1000).toISOString();
+    expect(await ctx.store.requeueStaleEvents(before)).toBe(0);
+    expect(await ctx.store.requeueStaleEvents(after)).toBe(1);
+    expect((await ctx.store.getMetricsSnapshot()).pendingCount).toBe(1);
+  });
 });

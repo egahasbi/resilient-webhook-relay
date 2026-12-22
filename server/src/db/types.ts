@@ -66,6 +66,8 @@ export interface RelayStore {
   claimDueEvents(limit: number, nowIso: string): Promise<RelayEvent[]>;
   recordAttemptAndTransition(input: RecordAttemptInput): Promise<RelayEvent>;
   releaseClaimedEvents(ids: string[], nextAttemptAtIso: string): Promise<void>;
+  /** Puts events claimed before the cutoff and still PROCESSING back in the queue. */
+  requeueStaleEvents(claimedBeforeIso: string): Promise<number>;
   listEvents(query: ListEventsQuery): Promise<{ events: RelayEvent[]; total: number }>;
   getEventWithAttempts(id: string): Promise<EventWithAttempts | null>;
   replayEvent(id: string, additionalAttempts: number): Promise<RelayEvent | null>;

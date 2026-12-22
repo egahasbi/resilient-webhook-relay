@@ -158,6 +158,17 @@ export class SqliteRelayStore implements RelayStore {
     `);
   }
 
+  async requeueStaleEvents(claimedBeforeIso: string): Promise<number> {
+    return this.db
+      .prepare(
+        `UPDATE events
+         SET status = CASE WHEN attempt_count > 0 THEN 'RETRYING' ELSE 'PENDING' END,
+             updated_at = ?
+         WHERE status = 'PROCESSING' AND updated_at < ?`,
+      )
+      .run(new Date().toISOString(), claimedBeforeIso).changes;
+  }
+
   async close(): Promise<void> {
     this.db.close();
   }

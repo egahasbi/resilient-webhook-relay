@@ -163,6 +163,17 @@ export class PostgresRelayStore implements RelayStore {
     `);
   }
 
+  async requeueStaleEvents(claimedBeforeIso: string): Promise<number> {
+    const result = await this.pool.query(
+      `UPDATE events
+       SET status = CASE WHEN attempt_count > 0 THEN 'RETRYING' ELSE 'PENDING' END,
+           updated_at = $2
+       WHERE status = 'PROCESSING' AND updated_at < $1`,
+      [claimedBeforeIso, new Date().toISOString()],
+    );
+    return result.rowCount ?? 0;
+  }
+
   async close(): Promise<void> {
     await this.pool.end();
   }

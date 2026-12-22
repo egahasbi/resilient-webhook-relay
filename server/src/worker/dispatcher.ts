@@ -22,6 +22,7 @@ export class DeliveryDispatcher {
   private running = false;
   private tickInProgress = false;
   private nudgeRequested = false;
+  private lastRequeueMs = 0;
   private readonly activeDeliveries = new Set<Promise<void>>();
 
   constructor(
@@ -96,7 +97,24 @@ export class DeliveryDispatcher {
     }
   }
 
+  // A claim whose result was never saved (database outage) would stay PROCESSING forever.
+  // No live delivery outlasts its timeout, so three times that means it was abandoned.
+  private async requeueStale(): Promise<void> {
+    const now = Date.now();
+    if (now - this.lastRequeueMs < this.config.deliveryTimeoutMs) return;
+    this.lastRequeueMs = now;
+
+    const cutoff = new Date(now - this.config.deliveryTimeoutMs * 3).toISOString();
+    const requeued = await this.store.requeueStaleEvents(cutoff);
+    if (requeued > 0) {
+      console.warn(`[relay-server] requeued ${requeued} abandoned event(s)`);
+      this.hooks.onUpdate?.('events_requeued');
+    }
+  }
+
   private async runTickInternal(): Promise<number> {
+    await this.requeueStale();
+
     const availableSlots =
       this.config.workerConcurrency - this.activeDeliveries.size;
     if (availableSlots <= 0) return 0;
@@ -157,6 +175,7 @@ export class DeliveryDispatcher {
     let responseBody: string | null = null;
     let errorMessage: string | null = null;
     let retryAfterHeader: string | null = null;
+    let delivered = false;
 
     try {
       const res = await fetch(this.config.targetUrl, {
@@ -185,38 +204,42 @@ export class DeliveryDispatcher {
       const rawText = await res.text();
       responseBody = rawText.slice(0, 500);
 
-      if (res.ok) {
-        const durationMs = Date.now() - startedMs;
-        const deliveredAt = new Date().toISOString();
-        const deliveryLatencyMs = Math.max(
-          0,
-          Date.now() - Date.parse(event.createdAt),
-        );
-
-        this.circuitBreaker.recordSuccess();
-
-        await this.store.recordAttemptAndTransition({
-          eventRowId: event.id,
-          attemptNumber,
-          targetUrl: this.config.targetUrl,
-          statusCode,
-          durationMs,
-          outcome: 'SUCCESS',
-          errorMessage: null,
-          responseBody,
-          nextStatus: 'DELIVERED',
-          nextAttemptAt: deliveredAt,
-          deliveryLatencyMs,
-          deliveredAt,
-        });
-
-        this.hooks.onUpdate?.('event_delivered');
-        return;
+      delivered = res.ok;
+      if (!delivered) {
+        errorMessage = `HTTP ${statusCode}${responseBody ? `: ${responseBody}` : ''}`;
       }
-
-      errorMessage = `HTTP ${statusCode}${responseBody ? `: ${responseBody}` : ''}`;
     } catch (err) {
       errorMessage = err instanceof Error ? err.message : String(err);
+    }
+
+    // Saved outside the try: a failed database write must not count as a failed delivery.
+    if (delivered) {
+      const durationMs = Date.now() - startedMs;
+      const deliveredAt = new Date().toISOString();
+      const deliveryLatencyMs = Math.max(
+        0,
+        Date.now() - Date.parse(event.createdAt),
+      );
+
+      this.circuitBreaker.recordSuccess();
+
+      await this.store.recordAttemptAndTransition({
+        eventRowId: event.id,
+        attemptNumber,
+        targetUrl: this.config.targetUrl,
+        statusCode,
+        durationMs,
+        outcome: 'SUCCESS',
+        errorMessage: null,
+        responseBody,
+        nextStatus: 'DELIVERED',
+        nextAttemptAt: deliveredAt,
+        deliveryLatencyMs,
+        deliveredAt,
+      });
+
+      this.hooks.onUpdate?.('event_delivered');
+      return;
     }
 
     const durationMs = Date.now() - startedMs;
