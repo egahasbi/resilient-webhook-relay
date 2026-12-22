@@ -1,16 +1,30 @@
 # Resilient Webhook & Event Sync Relay
 
-A production-grade TypeScript monorepo bridging **CRM / Salesforce Platform Events & Outbound Webhooks** and external microservices with cryptographic verification, strict idempotency, backpressure control, circuit breaking, and Dead-Letter Queue (DLQ) replay.
+Delivers events from Salesforce or another CRM to your other services without losing or duplicating them, even when the receiving service is down.
 
-**Live demo:** https://resilient-webhook-relay.ehrdev.my.id
+**[Try the live demo](https://resilient-webhook-relay.ehrdev.my.id)**
 
-## Problem Statement
+![Relay console during a simulated outage: 40 events delivered, 40 held for retry, and 20 duplicates blocked](docs/console.webp)
 
-Naive webhook integrations between Salesforce/CRM and downstream microservices fail silently under real-world traffic:
-1. **At-least-once CRM redeliveries** cause duplicate downstream mutations (double billing, duplicate fulfillment, race-condition overwrites) when `Idempotency-Key` isn't enforced atomically.
-2. **Downstream outages or rate limits (`429` / `503`)** cause Salesforce callout timeouts or dropped events unless buffered in a durable outbox.
-3. **Uncontrolled retries** trigger thundering herds against recovering microservices.
-4. **Missing observability & DLQ tooling** forces engineers to grep logs or manually reconstruct failed payloads.
+*A simulated outage. The first 40 events were delivered, the next 40 are held safely until the receiver recovers, and 20 duplicates were blocked.*
+
+## The problem
+
+When a CRM sends an event straight to another service, three things often go wrong:
+
+- **The same event arrives twice**, so a customer is billed or an order is shipped twice.
+- **The receiver is down or too busy**, and the event is lost.
+- **Everything retries at once**, and the service goes down again as soon as it recovers.
+
+## How the relay handles it
+
+| Situation | What the relay does |
+|---|---|
+| Event arrives | Checks its HMAC-SHA256 signature and age, then saves it to the database before replying |
+| Same event sent again | Recognizes the `Idempotency-Key` and does not deliver it twice |
+| Receiver returns an error | Retries with growing, randomized delays and respects `Retry-After` |
+| Receiver keeps failing | Pauses delivery with a circuit breaker and sends one test event at a time until it recovers |
+| Event fails 5 times, or the receiver rejects it as invalid (`4xx`) | Moves it to a dead-letter list, where you can inspect and replay it |
 
 ## Architecture
 
@@ -84,14 +98,17 @@ docker compose up --build
 
 - Serves both the API and built React console on `http://localhost:4000` backed by PostgreSQL 16.
 
-## 2-Minute Interactive Demo Walkthrough
+## Try it in 2 minutes
 
-1. Open `http://localhost:5173`.
-2. **Verify healthy ingestion & deduplication:** Click **Send 50 Events + 20% Dups**. Watch ~40 unique events deliver (`202` → `DELIVERED`) and ~10 duplicate deliveries suppress at ingest (`200 deduplicated`), with **Downstream dup writes: 0**.
-3. **Simulate downstream outage:** In the **Mock Downstream Microservice** card, click **OUTAGE (100%)**.
-4. **Trigger burst during outage:** Click **Send 50 Events + 20% Dups** again. Watch consecutive `503` failures trip the **Circuit Breaker (`OPEN`)**, retry with exponential backoff + jitter, and land in **Dead Letter (DLQ)**.
-5. **Inspect failure timeline:** Switch to the **Dead Letter (DLQ)** tab and click **Inspect** on any event to view captured signed headers, JSON payload, and every attempt's status code and latency.
-6. **Heal & 100% recover:** Switch `/mock-target` back to **HEALTHY**, then click **Replay All DLQ (N)**. All dead-letter events re-queue and deliver (`DELIVERED`) with **0 duplicate downstream writes**.
+Use the [live demo](https://resilient-webhook-relay.ehrdev.my.id), or `http://localhost:5173` if you run it locally.
+
+1. Click **Send 50 Events + 20% Dups**. 40 events are delivered and 10 duplicates are blocked.
+2. In the **Mock Downstream Microservice** card, click **OUTAGE (100%)** to take the receiver down.
+3. Send 50 more events. After a few errors the circuit breaker opens (`CB: OPEN`) and the new events wait under **In-Flight / Retry**.
+4. Click **HEALTHY**. Within a few seconds the waiting events are delivered, with **0 duplicate writes**.
+5. Click **Inspect** on any event to see its signed headers, payload, and every delivery attempt.
+
+While the breaker is open, only one test event goes out every 10 seconds, so events take a while to reach the dead-letter list in this demo. The benchmark below covers dead-letter replay.
 
 ## Architectural Trade-Offs
 
