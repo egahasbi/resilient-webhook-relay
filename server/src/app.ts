@@ -2,7 +2,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import cors from 'cors';
-import express from 'express';
+import express, {
+  type NextFunction,
+  type Request,
+  type RequestHandler,
+  type Response,
+} from 'express';
 import {
   BurstSimulationSchema,
   ReplayBatchSchema,
@@ -37,6 +42,13 @@ const VALID_STATUSES = new Set<EventStatus>([
   'DELIVERED',
   'DEAD_LETTER',
 ]);
+
+// Express 4 does not catch rejected promises, so one failed query would end the process.
+const asyncRoute =
+  <P = Record<string, string>>(handler: (req: Request<P>, res: Response) => Promise<void>): RequestHandler<P> =>
+  (req, res, next) => {
+    handler(req, res).catch(next);
+  };
 
 export async function createRelayApp(
   overrides: Partial<RelayConfig> = {},
@@ -95,7 +107,7 @@ export async function createRelayApp(
   app.post(
     '/api/webhooks/ingest',
     express.raw({ type: '*/*', limit: '1mb' }),
-    async (req, res) => {
+    asyncRoute(async (req, res) => {
       const rawBody = Buffer.isBuffer(req.body)
         ? req.body
         : Buffer.from(
@@ -179,22 +191,22 @@ export async function createRelayApp(
         eventId: result.event.eventId,
         idempotencyKey: result.event.idempotencyKey,
       });
-    },
+    }),
   );
 
   // Metrics & SSE stream
-  app.get('/api/metrics', async (_req, res) => {
+  app.get('/api/metrics', asyncRoute(async (_req, res) => {
     const metrics = await getMetrics();
     res.json(metrics);
-  });
+  }));
 
-  app.get('/api/stream', async (req, res) => {
+  app.get('/api/stream', asyncRoute(async (req, res) => {
     req.setTimeout(0);
     await sseHub.addClient(res);
-  });
+  }));
 
   // Event & DLQ inspection
-  app.get('/api/events', async (req, res) => {
+  app.get('/api/events', asyncRoute(async (req, res) => {
     const statusParam =
       typeof req.query.status === 'string' ? req.query.status : undefined;
     const status =
@@ -215,19 +227,19 @@ export async function createRelayApp(
       offset: Number.isFinite(offset) ? offset : 0,
     });
     res.json(result);
-  });
+  }));
 
-  app.get('/api/events/:id', async (req, res) => {
+  app.get('/api/events/:id', asyncRoute<{ id: string }>(async (req, res) => {
     const data = await store.getEventWithAttempts(req.params.id);
     if (!data) {
       res.status(404).json({ error: 'Event not found' });
       return;
     }
     res.json(data);
-  });
+  }));
 
   // DLQ single & batch replay
-  app.post('/api/events/:id/replay', async (req, res) => {
+  app.post('/api/events/:id/replay', asyncRoute<{ id: string }>(async (req, res) => {
     const existing = await store.getEventWithAttempts(req.params.id);
     if (!existing) {
       res.status(404).json({ error: 'Event not found' });
@@ -256,9 +268,9 @@ export async function createRelayApp(
       eventIds: [replayed.id],
       event: replayed,
     });
-  });
+  }));
 
-  app.post('/api/dlq/replay-batch', express.json(), async (req, res) => {
+  app.post('/api/dlq/replay-batch', express.json(), asyncRoute(async (req, res) => {
     const parsed = ReplayBatchSchema.safeParse(req.body ?? {});
     if (!parsed.success) {
       res.status(400).json({
@@ -283,7 +295,7 @@ export async function createRelayApp(
       replayed: replayedIds.length,
       eventIds: replayedIds,
     });
-  });
+  }));
 
   // Self-contained Salesforce/CRM Burst Simulator
   app.post('/api/simulator/burst', express.json(), async (req, res) => {
@@ -405,13 +417,13 @@ export async function createRelayApp(
     res.json(dispatcher.circuitBreaker.getSnapshot());
   });
 
-  app.post('/api/simulator/reset', async (_req, res) => {
+  app.post('/api/simulator/reset', asyncRoute(async (_req, res) => {
     await store.resetAll();
     mockTarget.reset();
     dispatcher.circuitBreaker.reset();
     sseHub.scheduleBroadcast('simulator_reset');
     res.json({ ok: true });
-  });
+  }));
 
   // Serve built client static files in production if present
   const clientDistPath = path.resolve(process.cwd(), 'client/dist');
@@ -435,6 +447,17 @@ export async function createRelayApp(
       res.sendFile(path.join(staticDir, 'index.html'));
     });
   }
+
+  // Body-parser errors keep their 4xx status; anything else is a 500 without internals.
+  app.use((err: Error & { status?: number }, _req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    const status = err.status && err.status < 500 ? err.status : 500;
+    if (status === 500) console.error('[relay-server] request failed:', err.message);
+    res.status(status).json({ error: status === 500 ? 'Internal server error' : err.message });
+  });
 
   return {
     app,

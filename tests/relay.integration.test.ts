@@ -1,8 +1,10 @@
+import { EventEmitter } from 'node:events';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import request from 'supertest';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createRelayApp, type RelayAppContext } from '../server/src/app.js';
+import { PostgresRelayStore } from '../server/src/db/postgresStore.js';
 import { signPayload } from '../server/src/security/hmac.js';
 
 const SECRET = 'integration-test-secret';
@@ -326,5 +328,32 @@ describe('Resilient Webhook Relay integration', () => {
 
     expect(res.status).toBe(200);
     expect(res.body).toMatchObject({ accepted: 8, deduplicated: 2, failed: 0 });
+  });
+
+  it('survives dropped Postgres connections, both idle and checked out', async () => {
+    // Nothing connects until a query runs, so no database is needed here.
+    const store = new PostgresRelayStore('postgres://u:p@127.0.0.1:1/none');
+    const { pool } = store as unknown as { pool: EventEmitter };
+    const client = new EventEmitter();
+    pool.emit('connect', client);
+
+    expect(() => pool.emit('error', new Error('idle client lost'))).not.toThrow();
+    expect(() => client.emit('error', new Error('busy client lost'))).not.toThrow();
+    await store.close();
+  });
+
+  it('answers 500 and keeps running while the database is failing', async () => {
+    const { ctx, baseUrl } = await startTestServer();
+    const down = new Error('database is down');
+    vi.spyOn(ctx.store, 'listEvents').mockRejectedValue(down);
+    const claim = vi.spyOn(ctx.store, 'claimDueEvents').mockRejectedValue(down);
+
+    const res = await request(baseUrl).get('/api/events').timeout(2000);
+    expect(res.status).toBe(500);
+    expect(res.body).toEqual({ error: 'Internal server error' });
+
+    // The worker keeps polling instead of dying on the first failed claim.
+    await waitFor(async () => claim.mock.calls.length >= 3);
+    expect((await request(baseUrl).get('/api/health')).status).toBe(200);
   });
 });

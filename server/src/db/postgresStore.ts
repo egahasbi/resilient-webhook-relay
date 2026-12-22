@@ -93,6 +93,13 @@ export class PostgresRelayStore implements RelayStore {
 
   constructor(connectionString: string) {
     this.pool = new Pool({ connectionString });
+
+    // A dropped connection (database restart, network blip) must not end the process.
+    // Idle clients report through the pool; checked-out clients report on themselves.
+    const logDropped = (err: Error) =>
+      console.error('[relay-server] database connection lost:', err.message);
+    this.pool.on('error', logDropped);
+    this.pool.on('connect', (client) => client.on('error', logDropped));
   }
 
   async init(): Promise<void> {

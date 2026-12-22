@@ -9,6 +9,8 @@ export interface DispatcherHooks {
   onUpdate?: (reason: string) => void;
 }
 
+const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
 export class DeliveryDispatcher {
   private readonly store: RelayStore;
   private readonly config: RelayConfig;
@@ -86,6 +88,9 @@ export class DeliveryDispatcher {
         this.nudgeRequested = false;
         await this.runTickInternal();
       } while (this.running && this.nudgeRequested);
+    } catch (err) {
+      // The next poll retries; a database outage must not become an unhandled rejection.
+      console.error('[relay-server] worker tick failed:', errorText(err));
     } finally {
       this.tickInProgress = false;
     }
@@ -118,12 +123,16 @@ export class DeliveryDispatcher {
         continue;
       }
 
-      const task = this.deliverEvent(event).finally(() => {
-        this.activeDeliveries.delete(task);
-        if (this.running) {
-          this.nudge();
-        }
-      });
+      const task = this.deliverEvent(event)
+        .catch((err) => {
+          console.error('[relay-server] delivery not recorded:', errorText(err));
+        })
+        .finally(() => {
+          this.activeDeliveries.delete(task);
+          if (this.running) {
+            this.nudge();
+          }
+        });
       this.activeDeliveries.add(task);
       dispatched.push(task);
     }
