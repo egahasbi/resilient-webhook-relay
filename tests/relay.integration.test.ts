@@ -313,4 +313,18 @@ describe('Resilient Webhook Relay integration', () => {
     expect(ctx.dispatcher.circuitBreaker.getSnapshot().state).toBe('CLOSED');
     expect(ctx.mockTarget.getSnapshot().uniqueKeysReceived).toBe(4);
   });
+
+  it('delivers the simulator burst when the public Host cannot be called back', async () => {
+    const { baseUrl } = await startTestServer();
+
+    // Behind a TLS proxy the public hostname answers plain HTTP with a redirect,
+    // so the server must not use it to reach itself.
+    const res = await request(baseUrl)
+      .post('/api/simulator/burst')
+      .set('Host', 'relay.example.invalid')
+      .send({ count: 10, duplicateRatio: 0.2 });
+
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ accepted: 8, deduplicated: 2, failed: 0 });
+  });
 });

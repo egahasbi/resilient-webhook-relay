@@ -341,8 +341,9 @@ export async function createRelayApp(
       allToSend[j] = tmp;
     }
 
-    const host = req.get('host') ?? `127.0.0.1:${config.port}`;
-    const ingestUrl = `${req.protocol}://${host}/api/webhooks/ingest`;
+    // Call ourselves over loopback. The public Host behind a TLS proxy answers plain
+    // HTTP with a redirect, which turns the POST into a failure.
+    const ingestUrl = `http://127.0.0.1:${req.socket.localPort ?? config.port}/api/webhooks/ingest`;
     const startedMs = Date.now();
 
     let accepted = 0;
